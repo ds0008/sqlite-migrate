@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import perf_counter_ns
 from uuid import uuid4
 from dataclasses import dataclass
@@ -75,7 +79,25 @@ def _pending_migrations(conn, migrations):
     return pending
 
 
-def apply_migrations(conn: sqlite3.Connection, migrations: Sequence[Migration]) -> list[str]:
+def _backup(conn, directory, owner):
+    """Snapshot the main database without leaving the runner locked on restore."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    with NamedTemporaryFile(dir=directory, prefix=f"backup-{stamp}-", delete=False) as tmp:
+        path = Path(tmp.name)
+    try:
+        with closing(sqlite3.connect(path)) as copy:
+            conn.backup(copy)
+            copy.execute("DELETE FROM migration_lock WHERE owner = ?", (owner,))
+            copy.commit()
+        path.rename(path.with_name(f"backup-{stamp}-{owner}.sqlite3"))
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def apply_migrations(
+    conn: sqlite3.Connection, migrations: Sequence[Migration], *, backup_dir: str | Path | None = None
+) -> list[str]:
     """Use a dedicated connection and trusted SQL scripts without transaction commands."""
     if conn.in_transaction:
         raise ValueError("An idle connection is required")
@@ -97,9 +119,12 @@ def apply_migrations(conn: sqlite3.Connection, migrations: Sequence[Migration]) 
         conn.execute(f"PRAGMA busy_timeout = {timeout}")
 
     try:
+        pending = _pending_migrations(conn, scripts)
+        if pending and backup_dir is not None:
+            _backup(conn, backup_dir, owner)
         ensure_migrations_table(conn)
         applied = []
-        for migration in _pending_migrations(conn, scripts):
+        for migration in pending:
             # executescript commits a pre-existing transaction, so begin inside the script.
             started = perf_counter_ns()
             conn.executescript("BEGIN;\n" + migration.sql)

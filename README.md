@@ -38,6 +38,20 @@ commits with its history row. Use a dedicated idle connection. After a crash,
 inspect migration_lock and confirm the owner is no longer running before
 manually clearing a stale lock.
 
+## Optional backup before apply
+
+    python cli.py apply app.db migrations --backup-dir backups
+
+Use an existing, private directory. In Python, pass `backup_dir="backups"`
+to `apply_migrations`. With pending SQL, the runner takes one SQLite backup
+of the main database under the migration lock before the first script runs.
+It removes its lock row from the copy so a restored database can run migrations.
+Completed files use `backup-<UTC timestamp>-<unique ID>.sqlite3`.
+
+A backup error stops the run. A later SQL failure leaves the snapshot in
+place for manual recovery. Dry runs and runs with no pending scripts skip
+the backup. Without this option no backup is created.
+
 ## Batch imports
 
 Pass import_rows in batch.py a connection, parameterized INSERT statement,

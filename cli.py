@@ -32,6 +32,7 @@ def main():
     parser.add_argument("database", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--backup-dir", type=Path, help="snapshot before applying pending SQL")
     args = parser.parse_args()
     if not args.directory.is_dir():
         parser.error("expected a migrations directory")
@@ -52,7 +53,8 @@ def main():
                 print("All applied checksums match")
                 return 0
             if apply:
-                print("Applied:", ", ".join(apply_migrations(conn, scripts)) or "none")
+                applied = apply_migrations(conn, scripts, backup_dir=args.backup_dir)
+                print("Applied:", ", ".join(applied) or "none")
             else:
                 pending = pending_migrations(conn, scripts)
                 for script in scripts:

@@ -1,5 +1,8 @@
 import sqlite3
 import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from migrations import Migration, apply_migrations, pending_migrations
@@ -86,6 +89,66 @@ class TestMigrations(unittest.TestCase):
         recorded = conn.execute("SELECT version, duration_ms FROM schema_migrations").fetchall()
         self.assertEqual([row[0] for row in recorded], ["001"])
         self.assertGreaterEqual(recorded[0][1], 0)
+
+
+class TestBackups(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.scripts = [
+            Migration("001", "create", "CREATE TABLE items(id INTEGER);"),
+            Migration("002", "insert", "INSERT INTO items VALUES (1);"),
+        ]
+
+    def apply(self):
+        return apply_migrations(self.conn, self.scripts, backup_dir=self.directory)
+
+    def test_one_restorable_snapshot_before_all_scripts(self):
+        self.conn.execute("CREATE TABLE original AS SELECT 42 AS value")
+        self.assertEqual(self.apply(), ["001", "002"])
+        self.assertEqual(self.apply(), [])
+        snapshot, = self.directory.iterdir()
+        self.assertRegex(snapshot.name, r"^backup-\d{8}T\d{12}Z-\w+\.sqlite3$")
+        with closing(sqlite3.connect(snapshot)) as restored:
+            self.assertEqual(restored.execute("SELECT * FROM original").fetchall(), [(42,)])
+            self.assertEqual(apply_migrations(restored, self.scripts), ["001", "002"])
+
+    def test_failed_backup_stops_sql_and_releases_lock(self):
+        with self.assertRaises(FileNotFoundError):
+            apply_migrations(self.conn, self.scripts, backup_dir=self.directory / "missing")
+        self.assertEqual(self.apply(), ["001", "002"])
+
+    def test_interrupted_copy_leaves_no_partial_file(self):
+        class Interrupted(sqlite3.Connection):
+            def backup(self, target):
+                super().backup(target)
+                raise sqlite3.OperationalError("copy interrupted")
+
+        with closing(sqlite3.connect(":memory:", factory=Interrupted)) as source:
+            with self.assertRaisesRegex(sqlite3.OperationalError, "copy interrupted"):
+                apply_migrations(source, self.scripts, backup_dir=self.directory)
+            self.assertEqual(list(self.directory.iterdir()), [])
+            self.assertEqual(apply_migrations(source, self.scripts), ["001", "002"])
+
+    def test_failed_sql_preserves_snapshot_and_earlier_history(self):
+        apply_migrations(self.conn, self.scripts[:1])
+        self.scripts.append(Migration("003", "broken", "INVALID SQL;"))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.apply()
+        snapshot, = self.directory.iterdir()
+        with closing(sqlite3.connect(snapshot)) as restored:
+            self.assertEqual(restored.execute("SELECT * FROM items").fetchall(), [])
+            self.assertEqual(apply_migrations(restored, self.scripts[:2]), ["002"])
+
+    def test_checksum_failure_creates_no_snapshot(self):
+        apply_migrations(self.conn, self.scripts)
+        self.scripts[0] = Migration("001", "changed", "SELECT 1;")
+        with self.assertRaises(RuntimeError):
+            self.apply()
+        self.assertEqual(list(self.directory.iterdir()), [])
 
 
 if __name__ == "__main__":
